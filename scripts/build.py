@@ -76,6 +76,25 @@ def blank_manifest_sdk_version(manifest_path):
                 f.write(line)
 
 
+# codegen's own up-to-date check compares the manifest text, sdk_version included,
+# and codegen stamps sdk_version into the manifest it runs on. Blanking it after
+# every build (to keep the working tree clean) made the next codegen run see
+# different text than its cache and redo the full analysis. We remember the
+# stamped value and put it back before codegen runs.
+SDK_STAMP_PATH = os.path.join("out", "sdk_version.stamp")
+
+
+def set_manifest_sdk_version(manifest_path, value):
+    with open(manifest_path, "r") as f:
+        lines = f.readlines()
+    with open(manifest_path, "w") as f:
+        for line in lines:
+            if line.startswith("sdk_version"):
+                f.write(f'sdk_version = "{value}"\n')
+            else:
+                f.write(line)
+
+
 def compute_codegen_hash(manifest, manifest_path):
     """Hash every input that determines codegen output."""
     h = hashlib.sha256()
@@ -449,22 +468,54 @@ def main():
         with open(stamp_path, "r") as f:
             old_hash = f.read().strip()
 
-    # codegen re-stamps sdk_version into the manifest it was given, and the
-    # CMake build can run codegen again on its own; blank it back out in the
-    # working tree once building is over, even when it failed.
+    # Codegen is owned by the CMake build (generated/rexglue.cmake wires
+    # <project>_codegen into every target). Running rexglue.exe here as well made
+    # a full ~15 min analysis run twice: the CMake-driven run did not accept the
+    # first one's cache (the manifest's sdk_version gets re-stamped by codegen in
+    # between). So: configure, then at most one codegen, driven by CMake.
+    # codegen re-stamps sdk_version into the manifest; it is blanked back out in
+    # the working tree once building is over, even when it failed.
     try:
-        if not args.force_codegen and new_hash == old_hash and generated_present:
-            print("+ codegen inputs unchanged — skipping codegen (incremental build)")
-        else:
-            run([rexglue, "codegen", manifest_path], check=args.strict_codegen)
+        if os.path.exists(SDK_STAMP_PATH):
+            with open(SDK_STAMP_PATH, "r") as f:
+                stamped_sdk_version = f.read().strip()
+            if stamped_sdk_version:
+                set_manifest_sdk_version(manifest_path, stamped_sdk_version)
 
+        stale = args.force_codegen or new_hash != old_hash or not generated_present
+        ran_codegen = False
+        if not os.path.exists(os.path.join("generated", "rexglue.cmake")):
+            # Bootstrap only: CMakeLists include()s generated/rexglue.cmake
+            # unconditionally, so configure can't run until codegen has written it.
+            run([rexglue, "codegen", manifest_path], check=args.strict_codegen)
+            stale, ran_codegen = False, True
+        elif not stale:
+            print("+ codegen inputs unchanged — skipping codegen (incremental build)")
+
+        run(["cmake", "--preset", preset] + cmake_configure_args)
+
+        if stale:
+            # Inputs changed (new TU, edited hints, --force-codegen): clean the
+            # codegen target's outputs so CMake regenerates them once.
+            run(["cmake", "--build", "--preset", preset,
+                 "--target", f"{project_name}_codegen", "--clean-first"])
+            ran_codegen = True
+
+        if ran_codegen:
             os.makedirs("out", exist_ok=True)
             with open(stamp_path, "w") as f:
                 f.write(new_hash)
 
-        run(["cmake", "--preset", preset] + cmake_configure_args)
         run(["cmake", "--build", "--preset", preset, "--parallel", str(os.cpu_count() or 1)])
     finally:
+        try:
+            sdk_ver = load_manifest(manifest_path).get("project", {}).get("sdk_version", "")
+            if sdk_ver:
+                os.makedirs("out", exist_ok=True)
+                with open(SDK_STAMP_PATH, "w") as f:
+                    f.write(sdk_ver)
+        except Exception:
+            pass
         blank_manifest_sdk_version(manifest_path)
 
     print(f"+ cp {build_output} {exe_name}")
